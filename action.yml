@@ -12,8 +12,12 @@ inputs:
   unsigned-artifact-path:
     description: 'Local path to the unsigned artifact (.app, .zip containing a .app, or .dmg containing a .app)'
     required: true
+  entitlements:
+    description: 'Plist path or JSON object with a default plist and per-target paths'
+    required: false
+    default: ''
   entitlements-plist-path:
-    description: 'Path to entitlements.plist to bundle into the signing payload'
+    description: 'Legacy single-plist input. Cannot be combined with entitlements.'
     required: false
     default: ''
   artifact-name:
@@ -55,6 +59,7 @@ runs:
       shell: bash
       env:
         UNSIGNED_PATH: ${{ inputs.unsigned-artifact-path }}
+        ENTITLEMENTS: ${{ inputs.entitlements }}
         ENTITLEMENTS_PATH: ${{ inputs.entitlements-plist-path }}
         S3_BUCKET: ${{ inputs.codesign-s3-bucket }}
         ARTIFACT_NAME: ${{ inputs.artifact-name }}
@@ -107,20 +112,12 @@ runs:
           echo "::endgroup::"
         fi
 
-        # Bundle entitlements plist if provided
-        if [[ -n "${ENTITLEMENTS_PATH}" ]]; then
-          if [[ ! -f "${ENTITLEMENTS_PATH}" ]]; then
-            echo "::error::Entitlements plist not found: ${ENTITLEMENTS_PATH}"
-            exit 1
+        if [[ -n "$ENTITLEMENTS" || -n "$ENTITLEMENTS_PATH" ]]; then
+          if [[ "$upload_path" == "$UNSIGNED_PATH" ]]; then
+            upload_path="$(mktemp -d "$RUNNER_TEMP/codesign.XXXXXX")/$basename"
+            cp "$UNSIGNED_PATH" "$upload_path"
           fi
-          echo "::group::Bundling entitlements plist"
-          # If we haven't already copied to RUNNER_TEMP, do so now
-          if [[ "${upload_path}" == "${UNSIGNED_PATH}" ]]; then
-            cp "${upload_path}" "${RUNNER_TEMP}/${basename}"
-            upload_path="${RUNNER_TEMP}/${basename}"
-          fi
-          zip -u -j "${upload_path}" "${ENTITLEMENTS_PATH}"
-          echo "::endgroup::"
+          bash "$GITHUB_ACTION_PATH/scripts/bundle-entitlements.sh" "$upload_path"
         fi
 
         s3_key="unsigned/${artifact_name}-${basename}"

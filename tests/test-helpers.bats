@@ -191,29 +191,65 @@ SCRIPT
   [[ "$(get_output 's3-url')" == "s3://test-bucket/unsigned/my-artifact-test-artifact.zip" ]]
 }
 
-@test "upload: fails if entitlements plist is specified but missing" {
-  local artifact
-  artifact=$(create_test_artifact)
-  export UNSIGNED_PATH="${artifact}"
-  export ENTITLEMENTS_PATH="${BATS_TEST_TMPDIR}/nonexistent.plist"
-  export S3_BUCKET="test-bucket"
-  export ARTIFACT_NAME=""
+bundle_entitlements() {
+  cd "$BATS_TEST_TMPDIR"
+  mkdir -p Test.app
+  zip -qr payload.zip Test.app
+  ENTITLEMENTS="$1" ENTITLEMENTS_PATH="${2:-}" \
+    bash "$BATS_TEST_DIRNAME/../scripts/bundle-entitlements.sh" payload.zip
+}
 
-  run bash -c '
-    set -euo pipefail
-    if [[ ! -e "${UNSIGNED_PATH}" ]]; then
-      echo "::error::Unsigned artifact not found: ${UNSIGNED_PATH}"
-      exit 1
-    fi
-    if [[ -n "${ENTITLEMENTS_PATH}" ]]; then
-      if [[ ! -f "${ENTITLEMENTS_PATH}" ]]; then
-        echo "::error::Entitlements plist not found: ${ENTITLEMENTS_PATH}"
-        exit 1
-      fi
-    fi'
+@test "entitlements: only the new input renames a custom plist to the default" {
+  cd "$BATS_TEST_TMPDIR"
+  echo base > "my app.plist"
+  bundle_entitlements "" "my app.plist"
+  [[ "$(unzip -Z1 payload.zip)" != *"entitlements.plist"* ]]
+  bundle_entitlements "my app.plist"
+  [ "$(unzip -p payload.zip entitlements.plist)" = base ]
+}
 
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"Entitlements plist not found"* ]]
+@test "entitlements: keep same-named plists separate" {
+  cd "$BATS_TEST_TMPDIR"
+  mkdir desktop cli
+  echo base > base.plist
+  echo main > desktop/entitlements.plist
+  echo tool > cli/entitlements.plist
+  bundle_entitlements '{
+    "default": "base.plist",
+    "targets": {".": "desktop/entitlements.plist", "Contents/MacOS/My Tool": "cli/entitlements.plist"}
+  }'
+  unzip -q payload.zip
+  [ "$(cat entitlements.plist)" = base ]
+  [ "$(cat "$(jq -r '.["."]' entitlements.json)")" = main ]
+  [ "$(cat "$(jq -r '.["Contents/MacOS/My Tool"]' entitlements.json)")" = tool ]
+}
+
+@test "entitlements: an app-only plist never becomes the default" {
+  echo main > "$BATS_TEST_TMPDIR/main.plist"
+  bundle_entitlements '{"targets":{".":"main.plist"}}'
+  unzip -p payload.zip entitlements.json | jq -e 'has(".")'
+  [[ "$(unzip -Z1 payload.zip)" != *"entitlements.plist"* ]]
+}
+
+@test "entitlements: reject a second default" {
+  cd "$BATS_TEST_TMPDIR"
+  echo base > entitlements.plist
+  run bundle_entitlements entitlements.plist entitlements.plist
+  [[ "$status" == 1 && "$output" == *"Use only one"* ]]
+  zip -q payload.zip entitlements.plist
+  run bundle_entitlements entitlements.plist
+  [[ "$status" == 1 && "$output" == *"ZIP already contains entitlements"* ]]
+}
+
+@test "entitlements: reject missing files and invalid targets" {
+  echo base > "$BATS_TEST_TMPDIR/base.plist"
+  run bundle_entitlements "" missing.plist
+  [[ "$status" == 1 && "$output" == *"Entitlements plist not found"* ]]
+  for input in '{"targets":{".":"missing.plist"}}' '{"targets":{"../other":"base.plist"}}' \
+    '{"targets":{".":"base.plist",".":"base.plist"}}' '{"default":"base.plist","target":{}}'; do
+    run bundle_entitlements "$input"
+    [[ "$status" == 1 && "$output" == *"::error::"* ]]
+  done
 }
 
 @test "upload: default artifact name uses SHA and RUN_ID" {
